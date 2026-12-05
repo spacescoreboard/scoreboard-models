@@ -9,7 +9,11 @@ Twice a day (see .github/workflows/models.yml) this script:
      each model's grids for the lower 48 for the website's interactive map;
   3. when a storm is coming (4 inches or more for a big city in any model), draws the animated "model fight"
      snowfall map as an MP4 video, a GIF and a still image;
-  4. sends everything to the website, which checks the secret key.
+  4. sends everything to the website, which checks the secret key;
+  5. with the time left, reads on past day 7 as far as each model goes (the American to day 16, the European to
+     day 15 on its 00 and 12 UTC runs, the Canadian to day 10) and sends a second, long-range set of map grids,
+     every 12 hours, for the website's long-range page (/models/long-range/). If time runs short, that part is
+     skipped and the rest of the run is unaffected.
 
 Snow is the model's snowfall as liquid, times 10 (the usual 10-to-1 ratio), so all three models are measured the
 same way. Where a model's snowfall isn't available, snow is the precipitation that falls at or below about 33°F.
@@ -28,6 +32,11 @@ CITIES = json.load(open(os.path.join(HERE, "cities.json")))
 STEPS = list(range(0, 145, 3)) + list(range(150, 169, 6))   # forecast hours: every 3 hours to day 6, then every 6 to day 7
 PREV = {f: STEPS[i - 1] for i, f in enumerate(STEPS) if i}
 MAP_STEPS = [f for f in STEPS if f <= 72]   # the storm animation covers 3 days
+# The long-range page: every 12 hours to day 16. Past day 7 each model is read again, as far as it goes: the hours
+# below are the extra ones fetched (the American every 6 hours, so its 6-hour rain buckets add up; the others hold
+# their totals from the start of the run, so every 12 hours is enough).
+LONG_STEPS = list(range(0, 385, 12))
+LONG_EXTRA = {"gfs": list(range(174, 385, 6)), "ecmwf": list(range(180, 361, 12)), "gem": list(range(180, 241, 12))}
 I72 = STEPS.index(72)
 REGION = dict(w=-127.0, e=-65.0, s=23.0, n=51.0)
 UA = {"User-Agent": "WeatherScoreboard models job (weatherscoreboard.com)"}
@@ -260,7 +269,7 @@ def gem(cyc):
             w = (f - lo) / (hi - lo); store[f] = store[lo] * (1 - w) + store[hi] * w
     T[0] = T[3]; P[0] = np.zeros_like(P[3]); S = {0: np.zeros_like(P[3])}
     for f in STEPS[1:]: S[f] = S[PREV[f]] + np.clip(P[f] - P[PREV[f]], 0, None) * (T[f] <= 33) * 10
-    return dict(lat=lat, lon=lon, T=T, P=P, S=S, run=cyc, snow_note="GEM snow from temperature")
+    return dict(lat=lat, lon=lon, T=T, P=P, S=S, run=cyc, snow_note="GEM snow from temperature", src=dict(base=base, t=tname, p=pname))
 
 # ---------------------------------------------------------------- high-detail sources: NWS forecast grids and HRRR
 # Both come on projected grids (Lambert conformal, about 2.5 and 3 km), kept whole, with the projection, so they can be
@@ -550,22 +559,24 @@ def nearest_index(axis, want):
     i = np.clip(np.searchsorted(a, want), 1, len(a) - 1)
     i = np.where(np.abs(a[i - 1] - want) <= np.abs(a[i] - want), i - 1, i)
     return order[i]
-def encode(md, smp, shape):
+def encode(md, smp, shape, steps=None):
     """Each variable for every step as packed numbers: snow in tenths of an inch and rain in hundredths (uint16,
     65535 = no forecast), temperature in °F + 80 (uint8, 0 = no forecast)."""
-    snow = np.full((len(STEPS),) + shape, 65535, dtype="<u2"); rain = snow.copy(); temp = np.zeros((len(STEPS),) + shape, dtype="u1")
-    for n, f in enumerate(STEPS):
+    steps = steps or STEPS
+    snow = np.full((len(steps),) + shape, 65535, dtype="<u2"); rain = snow.copy(); temp = np.zeros((len(steps),) + shape, dtype="u1")
+    for n, f in enumerate(steps):
         for arr, k, sc in ((snow, "S", 10), (rain, "P", 100)):
             v = smp(md[k].get(f)); arr[n] = np.where(np.isnan(v), 65535, np.clip(np.round(v * sc), 0, 65534))
         v = smp(md["T"].get(f)); temp[n] = np.where(np.isnan(v), 0, np.clip(np.round(v) + 80, 1, 255))
     return {"snow": snow, "rain": rain, "temp": temp}
 
-def export_grids(md, key):
+def export_grids(md, key, steps=None, tag=""):
     import gzip
     lats, lons = grid_axes(); tlon, tlat = np.meshgrid(lons, lats)
     out = {}
-    for var, arr in encode(md, sampler(md, tlat, tlon), tlat.shape).items():
-        p = os.path.join(OUT, f"{key}-{var}.bin"); open(p, "wb").write(gzip.compress(arr.tobytes(), 6)); out[f"{key}-{var}.bin"] = p
+    for var, arr in encode(md, sampler(md, tlat, tlon), tlat.shape, steps).items():
+        name = f"{key}-{tag}{var}.bin"
+        p = os.path.join(OUT, name); open(p, "wb").write(gzip.compress(arr.tobytes(), 6)); out[name] = p
     return out
 
 # High-detail tiles for the NWS and HRRR (about 2 miles), published with GitHub Pages: the lower 48 on a 0.03°
@@ -785,6 +796,13 @@ def main():
         if sent < 3 * len(models) and len(GRIDS) < 3 * len(models): meta.pop("grid")
     except Exception:
         log("grids failed:", traceback.format_exc()[-600:])
+    # The long-range page: with the time left, each global model read on past day 7, then grids every 12 hours.
+    if meta.get("grid"):
+        try:
+            meta["long"] = long_range({k: models[k] for k in globals_}, meta["grid"]["stamp"])
+        except Exception:
+            log("long range failed:", traceback.format_exc()[-600:])
+        if not meta.get("long"): meta.pop("long", None)
     os.makedirs(os.path.join(OUT, "pages"), exist_ok=True)  # GitHub Pages needs the folder, even if empty
     open(os.path.join(OUT, "pages", "index.html"), "w").write("<!doctype html><title>Weather Scoreboard model data</title><p>Map data for <a href=\"https://www.weatherscoreboard.com/models/\">WeatherScoreboard.com/models</a>.</p>"
         "<p>These files are published for WeatherScoreboard.com and aren't offered for reuse. Images © Weather Scoreboard. Underlying data: NOAA (public domain); "
@@ -793,6 +811,117 @@ def main():
     pts = {"runs": meta["runs"], "steps": STEPS, "cities": points}
     deliver(meta, pts, files)
     upload(meta, pts, files)
+
+# ---------------------------------------------------------------- the long-range page (days 8 to 16)
+# Each reader adds the hours past day 7 to the model's own T, P and S (same grid, same units), carrying the totals on
+# from hour 168. A reader that stops partway keeps what it got; the grid marks the rest "no forecast".
+def gfs_long(md):
+    cyc = md["run"]; ymd, hh = cyc.strftime("%Y%m%d"), cyc.strftime("%H")
+    T, P, S = md["T"], md["P"], md["S"]; tot = {0: 0, 168: P[168] * 25.4}; prev = 168
+    for f in LONG_EXTRA["gfs"]:
+        url = ("https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl?dir=%2Fgfs." + ymd + "%2F" + hh + "%2Fatmos"
+               f"&file=gfs.t{hh}z.pgrb2.0p25.f{f:03d}&var_TMP=on&var_APCP=on&var_CSNOW=on&lev_2_m_above_ground=on&lev_surface=on"
+               f"&subregion=&toplat={REGION['n']+1}&bottomlat={REGION['s']-1}&leftlon={360+REGION['w']-1}&rightlon={360+REGION['e']+1}")
+        blob = get(url, ok404=True)
+        if not blob: log(f"  GFS long range stops at hour {prev} (f{f:03d} not available)"); break
+        msgs = grib_fields(blob); time.sleep(1)
+        temp = next((m for m in msgs if m["name"] == "2t"), None)
+        if temp is None: log(f"  GFS f{f:03d}: no temperature"); break
+        T[f] = (subset(temp["lats"], temp["lons"], temp["values"])[2] - 273.15) * 9 / 5 + 32
+        frac = None
+        for m in msgs:
+            if m["name"] == "csnow": frac = subset(m["lats"], m["lons"], m["values"])[2]
+        for m in sorted((m for m in msgs if m["name"] == "tp"), key=lambda m: -m["s0"]):  # rain and melted snow, mm
+            if m["s0"] in tot and m["s1"] not in tot: tot[m["s1"]] = tot[m["s0"]] + subset(m["lats"], m["lons"], m["values"])[2]
+        if f not in tot: log(f"  GFS f{f:03d}: no precipitation total"); T.pop(f, None); break
+        P[f] = tot[f] / 25.4
+        frac = frac if frac is not None else (T[f] <= 33).astype("float32")
+        S[f] = S[prev] + np.clip(P[f] - P[prev], 0, None) * frac * 10
+        prev = f
+    return prev
+
+def ecmwf_long(md):
+    from ecmwf.opendata import Client
+    cyc = md["run"]; steps = LONG_EXTRA["ecmwf"]; target = os.path.join(OUT, "ec-long.grib2")
+    if cyc.hour not in (0, 12): log("  ECMWF long range: only the 00 and 12 UTC runs go past day 6"); return 168
+    got = False
+    for src in ("ecmwf", "aws"):
+        for params in (["2t", "tp", "sf"], ["2t", "tp"]):
+            try:
+                limited(left(600), Client(source=src).retrieve, date=cyc.strftime("%Y%m%d"), time=cyc.hour, type="fc", step=steps, param=params, target=target)
+                got = True; break
+            except Exception as e:
+                log("  ECMWF long range", src, params[-1], "failed:", type(e).__name__, str(e)[:120])
+                if DEADLINE and time.time() > DEADLINE - 30: return 168
+        if got: break
+    if not got: return 168
+    T, P, S = md["T"], md["P"], md["S"]; SF = {}
+    for m in grib_fields(open(target, "rb").read()):
+        v = subset(m["lats"], m["lons"], m["values"])[2]
+        if m["name"] == "2t": T[m["s1"]] = (v - 273.15) * 9 / 5 + 32
+        elif m["name"] == "tp": P[m["s1"]] = v * 1000 / 25.4
+        elif m["name"] == "sf": SF[m["s1"]] = v * 1000 / 25.4 * 10
+    prev = 168
+    for f in steps:
+        if f not in T or f not in P: break
+        S[f] = SF[f] if f in SF and md.get("snow_note") == "ECMWF snowfall" else S[prev] + np.clip(P[f] - P[prev], 0, None) * (T[f] <= 33) * 10
+        prev = f
+    for f in steps:  # anything past a gap is dropped, so totals never jump
+        if f > prev: T.pop(f, None); P.pop(f, None); S.pop(f, None)
+    return prev
+
+def gem_long(md):
+    src = md.get("src")
+    if not src: return 168
+    from concurrent.futures import ThreadPoolExecutor
+    cyc = md["run"]; base = src["base"]; steps = LONG_EXTRA["gem"]
+    jobs = [(f, name, which) for f in steps for name, which in ((src["t"], "T"), (src["p"], "P"))]
+    def fetch(job):
+        f, name, which = job
+        return job, get(base + f"{f:03d}/" + re.sub(r"_PT\d{3}H", f"_PT{f:03d}H", name), tries=3, timeout=90)
+    got = {}
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for job, blob in ex.map(fetch, jobs):
+            if blob: m = grib_fields(blob)[0]; got[job] = subset(m["lats"], m["lons"], m["values"])[2]
+    T, P, S = md["T"], md["P"], md["S"]; prev = 168
+    for f in steps:
+        t, p = got.get((f, src["t"], "T")), got.get((f, src["p"], "P"))
+        if t is None or p is None: log(f"  GEM long range stops at hour {prev}"); break
+        T[f] = (t - 273.15) * 9 / 5 + 32; P[f] = p / 25.4
+        S[f] = S[prev] + np.clip(P[f] - P[prev], 0, None) * (T[f] <= 33) * 10
+        prev = f
+    return prev
+
+def long_range(models, stamp):
+    """Reads each global model past day 7 (its own share of the time left, keeping 3 minutes to send the run), then
+    makes and sends the long-range grids: <model>-long-snow.bin and so on, every 12 hours from the start of the run.
+    Returns the description for meta["long"], or None."""
+    global DEADLINE
+    readers = {"gfs": gfs_long, "ecmwf": ecmwf_long, "gem": gem_long}; ends = {}
+    for key in ("gfs", "ecmwf", "gem"):
+        if key not in models: continue
+        end = JOB_START + JOB_LIMIT - 180
+        if end - time.time() < 120: log(f"long range {key}: skipped, out of time"); continue
+        DEADLINE = min(time.time() + 10 * 60, end); t0 = time.time()
+        try:
+            ends[key] = readers[key](models[key]); log(f"long range {key}: to hour {ends[key]} in {time.time() - t0:.0f}s")
+        except OutOfTime:
+            log(f"long range {key}: out of time after {time.time() - t0:.0f}s")
+        except Exception as e:
+            log(f"long range {key}: {type(e).__name__}: {str(e)[:200]}")
+        finally:
+            DEADLINE = None
+    keep = [k for k in ends if ends[k] > 168]
+    if not keep: log("long range: nothing past day 7 this run"); return None
+    sent = 0
+    for key in ("gfs", "ecmwf", "gem"):
+        if key not in models: continue   # a model that stops at day 7 this time still shows its first week
+        for name, path in export_grids(models[key], key, LONG_STEPS, "long-").items():
+            GRIDS[name] = path; sent += upload_grid(stamp, name, path)
+    log(f"long range: grids for {', '.join(k for k in ('gfs', 'ecmwf', 'gem') if k in models)}, {sent} files sent")
+    return dict(GRID, stamp=stamp, steps=LONG_STEPS, models=[k for k in ("gfs", "ecmwf", "gem") if k in models],
+                ends={k: ends.get(k, 168) for k in models}, runs={k: models[k]["run"].isoformat() for k in models},
+                vars={"snow": {"type": "u16", "scale": 0.1}, "rain": {"type": "u16", "scale": 0.01}, "temp": {"type": "u8", "offset": -80}})
 
 GRIDS = {}
 def deliver(meta, points, files):
