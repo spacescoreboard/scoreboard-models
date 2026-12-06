@@ -48,7 +48,7 @@ def main():
     tlon, tlat = np.meshgrid(lons, lats)
     data = np.zeros((len(HOURS), R, K), dtype="u1"); used = None
     for cyc in runs():
-        ymd, hh = cyc.strftime("%Y%m%d"), cyc.strftime("%H"); smp = None
+        ymd, hh = cyc.strftime("%Y%m%d"), cyc.strftime("%H"); smp = None; held = None
         try:
             log(f"HRRR {ymd} {hh}Z: downloading 49 hours")
             for n, fh in enumerate(HOURS):
@@ -60,10 +60,15 @@ def main():
                 la, lo, proj, msgs = M.grib_proj(blob); time.sleep(1)   # NOMADS asks for gentle use
                 if smp is None: smp = M.sampler(dict(lat=la, lon=lo, proj=proj), tlat, tlon)
                 f = {m["name"]: m["values"] for m in msgs}
-                # names as pygrib gives them: refc, crain, csnow, cicep, cfrzr (an hour-0 file may lack the types)
-                z = np.zeros_like(next(iter(f.values())))
+                # names as pygrib gives them: refc, crain, csnow, cicep, cfrzr
                 if "refc" not in f: raise RuntimeError(f"f{fh:02d}: no reflectivity")
-                data[n] = encode(smp(f["refc"]), smp(f.get("crain", z)), smp(f.get("csnow", z)), smp(f.get("cicep", z)), smp(f.get("cfrzr", z)))
+                refc = smp(f["refc"])
+                if "crain" not in f and "csnow" not in f:
+                    # The hour-0 file has radar but no precipitation types: it borrows hour 1's (just below).
+                    held = refc; continue
+                types = [smp(f[k]) if k in f else np.zeros_like(refc) for k in ("crain", "csnow", "cicep", "cfrzr")]
+                data[n] = encode(refc, *types)
+                if held is not None: data[n - 1] = encode(held, *types); held = None
             used = cyc; break
         except Exception as e:
             log(f"HRRR {hh}Z: {type(e).__name__}: {str(e)[:200]}")
