@@ -1,0 +1,44 @@
+name: Future radar
+
+# The HRRR's simulated radar and precipitation type, every hour for 48 hours, four times a day: about 2 hours after
+# each of the HRRR's 48-hour runs (00, 06, 12 and 18 UTC). The results go to this repository's fr-data branch,
+# where the website collects them. Separate from the other jobs, so none can hold up another.
+on:
+  schedule:
+    - cron: "5 2 * * *"
+    - cron: "5 8 * * *"
+    - cron: "5 14 * * *"
+    - cron: "5 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: futureradar
+  cancel-in-progress: false
+
+jobs:
+  futureradar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Python packages
+        run: pip install -r requirements.txt
+      - name: Download the HRRR and make the future radar
+        run: python futureradar.py
+      - name: Publish it to the fr-data branch
+        run: |
+          cd out/fr
+          rm -rf hires
+          git init -q -b fr-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Future radar $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" fr-data
