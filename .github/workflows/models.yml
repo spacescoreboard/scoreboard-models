@@ -4,6 +4,9 @@ on:
   schedule:
     - cron: "20 9 * * *"
     - cron: "20 21 * * *"
+    # Backups two hours later, in case GitHub drops a scheduled run when it's busy (it does, without any error).
+    - cron: "20 11 * * *"
+    - cron: "20 23 * * *"
   workflow_dispatch:
     inputs:
       force_map:
