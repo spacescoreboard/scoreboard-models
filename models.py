@@ -668,7 +668,7 @@ def preview(models, var, name="preview"):
     halo = [pe.withStroke(linewidth=3, foreground="white")]
     show = ("Seattle", "San Francisco", "Los Angeles", "Phoenix", "Salt Lake City", "Denver", "Dallas", "Houston", "Minneapolis", "Kansas City",
             "Chicago", "St. Louis", "Detroit", "Nashville", "Atlanta", "Washington", "New York", "Boston")
-    seen = set()
+    seen = set(); field = (md["S"] if var == "snow" else md["P"]).get(last)
     for c in sorted([c for c in CITIES if c["name"] in show], key=lambda c: c["rank"]):
         if c["name"] in seen: continue  # Kansas City, MO and KS: one label
         seen.add(c["name"])
@@ -676,6 +676,10 @@ def preview(models, var, name="preview"):
         if not (X0 + 60 < x < X1 - 260 and Y0 + 120 < y < Y1 - 60): continue
         ax.plot(x, y, "o", ms=3.5, color="#14233A", zorder=6)
         ax.text(x + 22, y + 10, c["name"], fontsize=11, family=body, color="#14233A", zorder=6, path_effects=halo)
+        # The city's 7-day total under its name, from the same map; none when it's under a tenth of an inch
+        v = float(sampler(md, np.array([c["lat"]]), np.array([c["lon"]]))(field)[0]) if field is not None else float("nan")
+        if np.isfinite(v) and v >= 0.1:
+            ax.text(x + 22, y - 62, f'{v:.1f}"', fontsize=11, family=body, fontweight="bold", color="#14233A", zorder=6, path_effects=halo)
     # Legend, bottom right
     lx, ly, lw, lh = X1 - (X1 - X0) * 0.36, Y0 + (Y1 - Y0) * 0.05, (X1 - X0) * 0.33, (Y1 - Y0) * 0.022
     n = len(colors); ax.add_patch(plt.Rectangle((lx - 25, ly - lh * 2.6), lw + 50, lh * 5.2, facecolor="white", edgecolor="#D3DEE9", zorder=7))
