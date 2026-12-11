@@ -458,7 +458,7 @@ def draw(models, totals, force=False):
     STATES = polys("ne_50m_admin_1_states_provinces_lakes.geojson", lambda p: p.get("adm0_a3") in ("USA", "CAN", "MEX"))
 
     LEVELS = [0.1, 1, 2, 3, 4, 6, 8, 12, 18, 24, 99]
-    COLORS = ["#CFE1F4", "#A9CBEC", "#84B3E1", "#5E96D2", "#3D77BE", "#2459A3", "#183F80", "#0E2A5C", "#F2B33D", "#C77700"]
+    COLORS = ["#C6DBEF", "#9ECAE1", "#6BAED6", "#4292C6", "#2171B5", "#08519C", "#6A51A3", "#8E3FA8", "#C2378F", "#E7298A"]
     cmap = ListedColormap(COLORS); norm = BoundaryNorm(LEVELS, cmap.N)
     mx = lambda c: max(totals[m][c["k"]] for m in totals)
     inside = [c for c in big if la0 <= c["lat"] <= la1 and lo0 <= c["lon"] <= lo1]
@@ -614,10 +614,10 @@ def export_hires(sources, stamp):
     return done
 
 # ---------------------------------------------------------------- the homepage picture (Model Watch)
-# Our colors (see the plugin's models-map.js): snow ice to navy, rain teal to navy, gold for the biggest totals.
+# The same colors as the plugin's models-map.js: snow light blue to dark blue, then purple and pink for the biggest totals; rain green to blue, then purple and pink.
 PREVIEW_SCALES = {
-    "snow": ([0.1, 1, 2, 3, 4, 6, 8, 12, 18, 24, 999], ["#CFE1F4", "#A9CBEC", "#84B3E1", "#5E96D2", "#3D77BE", "#2459A3", "#183F80", "#0E2A5C", "#F2B33D", "#C77700"], ["0.1", "1", "2", "3", "4", "6", "8", "12", "18", "24+"]),
-    "rain": ([0.01, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 999], ["#CDEBE8", "#A3D9D3", "#7CC7BE", "#52B1A6", "#2D998E", "#127F76", "#0E6560", "#1F4E79", "#14336E", "#F2B33D", "#C77700"], ["0.01", "0.1", "¼", "½", "¾", "1", "1½", "2", "3", "4", "6+"]),
+    "snow": ([0.1, 1, 2, 3, 4, 6, 8, 12, 18, 24, 999], ["#C6DBEF", "#9ECAE1", "#6BAED6", "#4292C6", "#2171B5", "#08519C", "#6A51A3", "#8E3FA8", "#C2378F", "#E7298A"], ["0.1", "1", "2", "3", "4", "6", "8", "12", "18", "24+"]),
+    "rain": ([0.01, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 999], ["#D9F0D3", "#ADDDA3", "#78C679", "#41AB5D", "#238443", "#1D91C0", "#225EA8", "#253494", "#7A3E9D", "#B0358B", "#E0218A"], ["0.01", "0.1", "¼", "½", "¾", "1", "1½", "2", "3", "4", "6+"]),
 }
 def preview(models, var, name="preview"):
     """One still picture for the homepage: one model's total snow (or rain) over the next 7 days across the lower 48,
