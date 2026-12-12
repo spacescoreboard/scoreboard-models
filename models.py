@@ -484,9 +484,11 @@ def draw(models, totals, force=False):
     headline = "Snowfall forecast: the models disagree" if spreads and max(spreads) >= 4 else "Snowfall forecast: the models agree"
     names = {"gfs": "American (GFS)", "ecmwf": "European (ECMWF)", "gem": "Canadian (GEM)"}
     order = [k for k in ("gfs", "ecmwf", "gem") if k in models]
+    runlab = {k: models[k]["run"] for k in order}
+    models = {k: align(models[k], max(runlab.values())) for k in order}
     proj_grid = {k: tr.transform(models[k]["lon"], models[k]["lat"]) for k in order}
     et = dt.timezone(dt.timedelta(hours=-5))  # Eastern Standard Time label (approximate in summer)
-    start = max(models[k]["run"] for k in order)
+    start = max(runlab.values())
     def clock(f):
         t = (start + dt.timedelta(hours=f)).astimezone(et); hr = t.hour
         return t.strftime("%a ") + f"{(hr % 12) or 12} {'AM' if hr < 12 else 'PM'}"
@@ -498,7 +500,7 @@ def draw(models, totals, force=False):
         fig = plt.figure(figsize=(12, 5.4), dpi=100, facecolor="white")
         hl = fig.text(0.025, 0.93, headline, fontfamily=HEAD, fontsize=21, color=INK, fontweight="heavy")
         fig.text(0.025, 0.885, f"Total snow since {clock(0)} ET", fontfamily=BODY, fontsize=12, color=SLATE)
-        runs = " · ".join(f"{names[k].split(' ')[0]} {models[k]['run'].strftime('%HZ %b %-d')}" for k in order)
+        runs = " · ".join(f"{names[k].split(' ')[0]} {runlab[k].strftime('%HZ %b %-d')}" for k in order)
         mr = fig.text(0.975, 0.925, "Model runs: " + runs, fontfamily=BODY, fontsize=9.5, color=SLATE, ha="right")
         rd = fig.canvas.get_renderer()  # never let the headline run into the model runs (it's wider in the standard font)
         while hl.get_window_extent(rd).x1 > mr.get_window_extent(rd).x0 - 24 and hl.get_fontsize() > 14: hl.set_fontsize(hl.get_fontsize() - 1)
@@ -543,6 +545,37 @@ def draw(models, totals, force=False):
     return dict(headline=headline, region=[la0, la1, lo0, lo1], cities=[c["k"] for c in CITIES if max(totals[m][c["k"]] for m in totals) >= 1],
                 show=[{"k": c["k"], "totals": {k: round(total_at(k, c, 72), 1) for k in order}} for c in show])
 
+# ---------------------------------------------------------------- one clock for every model
+# The models don't always come from the same run: the American runs every 6 hours, the others every 12, and any of
+# them can fall back to an earlier run. Their hours count from their own run, but the website's map (and the storm
+# map) count every model's hours from the newest run (ALIGN_START). So before drawing or sending map data, each
+# global model is shifted onto that clock: its temperature at the same moment, and its rain and snow from the newest
+# run's start time on. Without this, a run 12 hours older showed 3 AM temperatures at 3 PM. (The NWS and HRRR are
+# already lined up when they're read. The city forecasts sent for grading keep each model's own clock, with its
+# own run time.)
+ALIGN_START = None
+def align(md, start=None):
+    start = start or ALIGN_START
+    if start is None or md.get("proj"): return md
+    off = (start - md["run"]).total_seconds() / 3600
+    if abs(off) < 0.01: return md
+    def at(store, h):
+        keys = sorted(k for k, v in store.items() if v is not None)
+        if not keys or h < keys[0] - 0.01 or h > keys[-1] + 0.01: return None
+        if store.get(h) is not None: return store[h]
+        lo = max(k for k in keys if k <= h); hi = min(k for k in keys if k >= h)
+        w = (h - lo) / (hi - lo); return store[lo] * (1 - w) + store[hi] * w
+    out = dict(md); out["run"] = start; out["run0"] = md["run"]; out["T"], out["P"], out["S"] = {}, {}, {}
+    p0, s0 = at(md["P"], off), at(md["S"], off)
+    for f in md["T"]:
+        h = f + off
+        out["T"][f] = at(md["T"], h)
+        p, sn = at(md["P"], h), at(md["S"], h)
+        out["P"][f] = np.clip(p - p0, 0, None) if p is not None and p0 is not None else None
+        out["S"][f] = np.clip(sn - s0, 0, None) if sn is not None and s0 is not None else None
+    log(f"  {md.get('snow_note', '').split(' ')[0] or 'model'}: run {md['run']:%HZ %b %-d} lined up with {start:%HZ %b %-d} ({off:+.0f} hours)")
+    return out
+
 # ---------------------------------------------------------------- map grids for the website's interactive map
 # One grid for the lower 48, 0.25° wide columns, rows evenly spaced in Web Mercator (so the browser map can stretch it
 # straight onto its map), filled from each model by blending its four nearest grid points.
@@ -572,6 +605,7 @@ def encode(md, smp, shape, steps=None):
 
 def export_grids(md, key, steps=None, tag=""):
     import gzip
+    md = align(md)
     lats, lons = grid_axes(); tlon, tlat = np.meshgrid(lons, lats)
     out = {}
     for var, arr in encode(md, sampler(md, tlat, tlon), tlat.shape, steps).items():
@@ -630,7 +664,7 @@ def preview(models, var, name="preview"):
     from matplotlib.patches import Polygon as MPoly
     from pyproj import Transformer
     from PIL import Image
-    pick = next(k for k in ("ecmwf", "gfs", "gem") if k in models); md = models[pick]; last = STEPS[-1]
+    pick = next(k for k in ("ecmwf", "gfs", "gem") if k in models); md = models[pick]; last = STEPS[-1]   # its own 7-day total (lining it up would cut off the last hours)
     fdir = os.path.join(HERE, "fonts"); os.makedirs(fdir, exist_ok=True); body = "DejaVu Sans"; site = os.environ.get("SITE_URL", "").rstrip("/")
     for f in ("AtkinsonHyperlegible-Regular.ttf", "AtkinsonHyperlegible-Bold.ttf"):  # the site's font, as for the storm map
         path = os.path.join(fdir, f)
@@ -743,6 +777,7 @@ def main():
         log("No model could be downloaded."); upload({"ok": False, "log": LOG}, None, {}); sys.exit(1)
 
     start = max(m["run"] for m in models.values())
+    global ALIGN_START; ALIGN_START = start
     globals_ = list(models)
     for key, fn in (("nws", nws), ("hrrr", hrrr)):  # the high-detail sources
         if not budget(8):
