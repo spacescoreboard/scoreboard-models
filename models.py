@@ -391,6 +391,11 @@ def nearest(md, la, lo):
     d = (md["lat"] - la) ** 2 + ((md["lon"] - lo) * math.cos(math.radians(la))) ** 2
     return np.unravel_index(np.argmin(d), d.shape)
 
+def in_grid(md, la, lo):
+    """Whether a city lies inside a global model's downloaded area (the lower 48). Alaska, Hawaii, Puerto Rico and the
+    Virgin Islands don't, and the nearest grid point would be hundreds of miles away, so they're left out."""
+    return float(md["lat"].min()) + 0.25 <= la <= float(md["lat"].max()) - 0.25 and float(md["lon"].min()) + 0.25 <= lo <= float(md["lon"].max()) - 0.25
+
 def city_series(md):
     if md.get("proj"):  # high-detail grids: blend the nearest points; missing values become null
         la = np.array([c["lat"] for c in CITIES]); lo = np.array([c["lon"] for c in CITIES]); smp = sampler(md, la, lo)
@@ -399,6 +404,7 @@ def city_series(md):
         return {c["k"]: [[r(cols["T"][f][i], 1), r(cols["P"][f][i], 2), r(cols["S"][f][i], 1)] for f in STEPS] for i, c in enumerate(CITIES)}
     out = {}
     for c in CITIES:
+        if not in_grid(md, c["lat"], c["lon"]): continue   # outside the lower 48: no forecast rather than a wrong one
         i, j = nearest(md, c["lat"], c["lon"])
         out[c["k"]] = [[round(float(md["T"][f][i, j]), 1), round(float(md["P"][f][i, j]), 2), round(float(md["S"][f][i, j]), 1)] for f in STEPS]
     return out
