@@ -154,6 +154,7 @@ def city_totals(e):
     """Each city's totals from every run: [snow 3 days, snow 7 days, rain 3 days, rain 7 days], each a sorted list."""
     out = {}
     for c in M.CITIES:
+        if not M.in_grid(e, c["lat"], c["lon"]): continue   # outside the lower 48 (Alaska, Hawaii, Puerto Rico, Virgin Islands)
         i, j = M.nearest(e, c["lat"], c["lon"])
         row = []
         for var, nd in (("snow", 1), ("rain", 2)):
