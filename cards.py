@@ -28,12 +28,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(M.OUT, "ens", "cards")
 GEO = os.environ.get("CARD_GEO", os.path.join(M.OUT, "geo"))
 TEST = os.environ.get("CARD_TEST", "") == "1"   # draws "MOCKUP" on the card (sample data)
-FORCE = os.environ.get("CARD_FORCE", "") == "true"   # a test card from real data even with no storm (never shown on the site)
+FORCE = os.environ.get("CARD_FORCE", "") == "true"   # with no real storm, a test card from real data (never shown on the site); real storms still get normal cards
 WINDOW = 72                                     # hours after the ensembles' run
 INK, SLATE, WATER, LAND, PAPER, GOLD = "#14233A", "#4A5A70", "#CFE0EE", "#EEF2F6", "#F7F9FB", "#F2B134"
 TEAM = {"gfs": ("American", "#D55E00"), "ecmwf": ("European", "#0072B2"), "gem": ("Canadian", "#009E73"),
         "nws": ("NWS", "#CC79A7"), "hrrr": ("HRRR", "#5B6B80")}
-TIERS = [(75, "Best shot", "#C2378F"), (45, "Good shot", "#6A51A3"), (20, "Some chance", "#2171B5"), (0, "Unlikely", "#7C8DA3")]
+TIERS = [(75, "Best shot", "#C2378F"), (45, "Good shot", "#6A51A3"), (20, "Some chance", "#2171B5"), (0, "Unlikely", "#5B6B80")]
 LEV = [10, 30, 50, 70, 90, 101]
 SNOW_COL = ["#C6DBEF", "#6BAED6", "#2171B5", "#6A51A3", "#C2378F"]
 RAIN_COL = ["#ADDDA3", "#41AB5D", "#1D91C0", "#253494", "#B0358B"]
@@ -406,7 +406,7 @@ def draw_card(card, size, path, field, LO, LA):
             r = fig.canvas.get_renderer(); tw = t.get_window_extent(r).width
             a.text(xx + 18 + tw + 9, hgt * 0.70, m["txt"], fontfamily=BODY, fontweight="bold", fontsize=19, color="white", va="center")
     def footer(y):
-        mark = "MOCKUP: sample data, not a forecast" if TEST else "TEST CARD: not shown on the site" if FORCE else ""
+        mark = "MOCKUP: sample data, not a forecast" if TEST else "TEST CARD: not shown on the site" if card.get("test") else ""
         fig.text(32 / W, 1 - y / H, mark or card["credit"], fontfamily=BODY, fontweight="bold", fontsize=15 if mark else 14, color="#B0358B" if mark else SLATE, va="center")
         fig.text(1 - 32 / W, 1 - y / H, "WeatherScoreboard.com", fontfamily=HEAD, fontweight="heavy", fontsize=18, color=INK, ha="right", va="center")
     if size in ("feed", "story"):
@@ -441,7 +441,7 @@ def draw_card(card, size, path, field, LO, LA):
             a.plot(xx + 7, yy - 7, "o", ms=12, color=c)
             a.text(xx + 24, yy, f"{name} ", fontfamily=BODY, fontsize=17, color="#C9D6E3", va="baseline")
             a.text(xx + 24 + 120, yy, m["txt"], fontfamily=BODY, fontweight="bold", fontsize=17, color="white", va="baseline")
-        mark = "MOCKUP: sample data" if TEST else "TEST CARD" if FORCE else ""
+        mark = "MOCKUP: sample data" if TEST else "TEST CARD" if card.get("test") else ""
         a.text(36, 600, mark or "WeatherScoreboard.com", fontfamily=BODY if mark else HEAD, fontweight="heavy", fontsize=17, color="#F28AC0" if mark else "white", va="baseline")
         geom.update(band=[mapw, 0, W, 230], head=[mapw + 36, 140, round(hs * 100 / 72)], sub=[mapw + 36, 200, round(ss * 100 / 72)], top=78, short_sub=True)
     fig.savefig(path, dpi=100, facecolor=PAPER); plt.close(fig)
@@ -475,8 +475,8 @@ def find_storms(got):
         for var, thr in (("snow", 1), ("rain", 1)):
             best = max(big_cities(), key=lambda c: chance_of(members_at(got, var, c["lat"], c["lon"]), thr))
             ch = chance_of(members_at(got, var, best["lat"], best["lon"]), thr)
-            if ch >= 5: return [(var, thr, best, ch)]
-    return found
+            if ch >= 5: return [(var, thr, best, ch)], True
+    return found, False
 
 def dist_km(a, b):
     return math.hypot((a["lat"] - b["lat"]) * 111, (a["lon"] - b["lon"]) * 111 * math.cos(math.radians((a["lat"] + b["lat"]) / 2)))
@@ -567,7 +567,7 @@ def make(got):
         for f in os.listdir(OUT): os.remove(os.path.join(OUT, f))
         need = [e for e in got.values() if WINDOW in e["snow"]]
         if len(need) < len(got): log("cards: an ensemble lacks hour", WINDOW)
-        storms = find_storms(got)
+        storms, forced = find_storms(got)   # forced: no real storm, so this run's one card is a test (CARD_FORCE)
         log("cards:", ", ".join(f"{v} {t:g}in {c['name']} {ch:.0f}%" for v, t, c, ch in storms) or "no storm")
         points = load_points() if storms else None
         cards = []
@@ -577,6 +577,7 @@ def make(got):
                 card = build(got, points, var, thr, seed, now)
                 if not card: log(f"cards: {seed['name']}: the models don't show it falling there; skipped"); continue
                 if dt.datetime.fromisoformat(card["window"][1]) < now: log(f"cards: {seed['name']}: already over"); continue
+                card["test"] = TEST or forced
                 field, LO, LA = chance_field(got, var, thr, card)
                 card["files"] = {}
                 for size in ("feed", "story", "wide"):
@@ -586,7 +587,7 @@ def make(got):
                 cards.append(jsonable(card)); log(f"cards: drew {card['id']}")
             except Exception:
                 log(f"cards: {seed['name']} failed:", traceback.format_exc()[-700:])
-        json.dump({"made": now.isoformat(), "test": TEST or FORCE, "runs": {k: e["run"].isoformat() for k, e in got.items()},
+        json.dump({"made": now.isoformat(), "test": TEST, "runs": {k: e["run"].isoformat() for k, e in got.items()},
                    "models_runs": {k: v.isoformat() for k, v in (points or {}).get("runs", {}).items()}, "cards": cards},
                   open(os.path.join(OUT, "cards.json"), "w"))
         return cards
