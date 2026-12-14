@@ -432,7 +432,7 @@ def draw(models, totals, force=False):
     INK, SLATE, LINE, WATER, LAND = "#14233A", "#4A5A70", "#B9C6D3", "#DCE8F2", "#F4F6F8"
 
     # Where: around the big cities with 4+ inches in any model (or the snowiest cities when forced).
-    big = [c for c in CITIES if c["rank"] < 200]
+    big = [c for c in CITIES if c["rank"] < 200 and all(c["k"] in totals[m] for m in totals)]   # lower 48 only
     hit = [c for c in big if max(totals[m][c["k"]] for m in totals) >= 4] or sorted(big, key=lambda c: -max(totals[m][c["k"]] for m in totals))[:6]
     la0, la1 = min(c["lat"] for c in hit) - 4, max(c["lat"] for c in hit) + 4
     lo0, lo1 = min(c["lon"] for c in hit) - 7, max(c["lon"] for c in hit) + 7
@@ -548,7 +548,7 @@ def draw(models, totals, force=False):
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", "4", "-i", os.path.join(OUT, "frame%03d.png"),
                     "-vf", "tpad=stop_mode=clone:stop_duration=2.5,scale=1200:-2,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
                     "-crf", "20", "-movflags", "+faststart", os.path.join(OUT, "map.mp4")], check=True)
-    return dict(headline=headline, region=[la0, la1, lo0, lo1], cities=[c["k"] for c in CITIES if max(totals[m][c["k"]] for m in totals) >= 1],
+    return dict(headline=headline, region=[la0, la1, lo0, lo1], cities=[c["k"] for c in CITIES if all(c["k"] in totals[m] for m in totals) and max(totals[m][c["k"]] for m in totals) >= 1],
                 show=[{"k": c["k"], "totals": {k: round(total_at(k, c, 72), 1) for k in order}} for c in show])
 
 # ---------------------------------------------------------------- one clock for every model
@@ -796,7 +796,7 @@ def main():
     DEADLINE = None
     points = {k: city_series(m) for k, m in models.items()}
     totals = {k: {c: v[I72][2] for c, v in points[k].items()} for k in globals_}   # snow over 72 hours, global models
-    big = [c for c in CITIES if c["rank"] < 200]
+    big = [c for c in CITIES if c["rank"] < 200 and all(c["k"] in totals[m] for m in totals)]   # Honolulu and Anchorage have no global-model forecast
     storm = any(max(totals[m][c["k"]] for m in totals) >= 4 for c in big)
     log("storm:", storm, "· snowiest big cities:", sorted(((round(max(totals[m][c['k']] for m in totals), 1), c["k"]) for c in big), reverse=True)[:5])
     meta = {"ok": True, "made": dt.datetime.now(dt.timezone.utc).isoformat(), "steps": STEPS, "notes": notes,
@@ -1015,7 +1015,7 @@ def upload(meta, points, files):
     for n, p in (files or {}).items(): send[n.replace(".", "_")] = (n, open(p, "rb"), "application/octet-stream")
     try:
         r = requests.post(url + "/wp-json/wis/v1/models", headers={**UA, "X-WIS-Key": key}, files=send, timeout=(15, 180))
-        log("upload:", r.status_code, r.text[:300])
+        log("upload: ", r.status_code, r.text[:300])
     except Exception as e:
         log("upload: failed,", type(e).__name__, "; the site will fetch this run from GitHub Pages")
 
