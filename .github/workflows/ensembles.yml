@@ -8,6 +8,11 @@ on:
     - cron: "50 9 * * *"
     - cron: "50 21 * * *"
   workflow_dispatch:
+    inputs:
+      test_card:
+        description: "Draw a test storm card even with no storm (marked TEST; never shown on the site)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -28,7 +33,10 @@ jobs:
           cache: pip
       - name: Install Python packages
         run: pip install -r requirements.txt
-      - name: Download the ensembles and work out the odds
+      - name: Download the ensembles, work out the odds and draw any storm cards
+        env:
+          WIS_MODELS_KEY: ${{ secrets.WIS_MODELS_KEY }}
+          CARD_FORCE: ${{ github.event.inputs.test_card || 'false' }}
         run: python ensembles.py
       - name: Publish the odds to the ens-data branch
         run: |
