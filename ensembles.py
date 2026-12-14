@@ -10,7 +10,8 @@ Twice a day (see .github/workflows/ensembles.yml) this script:
                                               percents, 255 = no data; layers: each time × each amount);
        <e>-mean-snow.bin, <e>-mean-rain.bin   the average of all the runs, every 12 hours (snow in tenths of an inch,
                                               rain in hundredths, 65535 = no data);
-  4. leaves everything in out/ens/, which the workflow publishes to this repository's ens-data branch. The website
+  4. when a storm is coming, draws storm cards for the website (cards.py), in out/ens/cards/;
+  5. leaves everything in out/ens/, which the workflow publishes to this repository's ens-data branch. The website
      collects it from there every 10 minutes, so nothing is sent to the site and no key is needed.
 
 Snow, as on the other model maps, is snowfall as liquid times 10 (the usual 10-to-1 ratio). Rain is rain only (the
@@ -209,6 +210,11 @@ def main():
     meta = {"ok": True, "v": 2, "made": made.isoformat(), "stamp": made.strftime("%Y%m%d%H%M"), "steps": STEPS, "windows": WINDOWS, "thr": THR,
             "runs": {k: e["run"].isoformat() for k, e in got.items()}, "members": {k: e["members"] for k, e in got.items()},
             "grid": {k: M.GRID[k] for k in ("w", "e", "s", "n", "cols", "rows")}, "files": files, "log": M.LOG[-40:]}
+    # Storm cards (cards.py): drawn from these ensembles and the latest models run, when a storm is coming.
+    import cards
+    made_cards = cards.make(got)
+    if made_cards: meta["cards"] = len(made_cards)
+    meta["log"] = M.LOG[-40:]
     json.dump(meta, open(os.path.join(EOUT, "latest.json"), "w"))
     open(os.path.join(EOUT, "README.md"), "w").write("Ensemble odds for WeatherScoreboard.com, made by ensembles.py. Not offered for reuse. "
         "Data: NOAA GEFS (public domain); ECMWF ENS forecast data © ECMWF, CC BY 4.0.\n")
