@@ -3,7 +3,8 @@
 Twice a day (see .github/workflows/models.yml) this script:
   1. downloads the next 72 hours of three forecast models: the American GFS (NOAA), the European IFS (ECMWF open
      data) and the Canadian GDPS/GEM (Environment and Climate Change Canada);
-  2. adds the National Weather Service's own forecast grids and NOAA's HRRR (both about 2 miles apart);
+  2. adds the National Weather Service's own forecast grids and NOAA's HRRR (both about 2 miles apart), and from the
+     American, the NWS and the HRRR, wind gusts and freezing rain, which go to the site city by city ("extras");
   3. reads each model's forecast for every Weather Scoreboard city for 7 days (temperature, rain and melted snow,
      snow; every 3 hours, then every 6 on day 7), which the website keeps to grade the models later, and saves
      each model's grids for the lower 48 for the website's interactive map;
@@ -151,11 +152,11 @@ def grib_fields(blob):
 # ---------------------------------------------------------------- GFS (NOAA, public domain)
 def gfs(cyc):
     ymd, hh = cyc.strftime("%Y%m%d"), cyc.strftime("%H")
-    T, P, S = {}, {}, {}; lat = lon = None; tot = {0: 0}
+    T, P, S, G, I = {}, {}, {}, {}, {}; lat = lon = None; tot = {0: 0}
     for f in STEPS:
         if f == 0: continue
         url = ("https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl?dir=%2Fgfs." + ymd + "%2F" + hh + "%2Fatmos"
-               f"&file=gfs.t{hh}z.pgrb2.0p25.f{f:03d}&var_TMP=on&var_APCP=on&var_CSNOW=on&lev_2_m_above_ground=on&lev_surface=on"
+               f"&file=gfs.t{hh}z.pgrb2.0p25.f{f:03d}&var_TMP=on&var_APCP=on&var_CSNOW=on&var_CFRZR=on&var_GUST=on&lev_2_m_above_ground=on&lev_surface=on"
                f"&subregion=&toplat={REGION['n']+1}&bottomlat={REGION['s']-1}&leftlon={360+REGION['w']-1}&rightlon={360+REGION['e']+1}")
         blob = get(url, ok404=True)
         if not blob: raise RuntimeError(f"GFS f{f:03d} not available for {ymd} {hh}Z")
@@ -163,9 +164,11 @@ def gfs(cyc):
         temp = next(m for m in msgs if m["name"] == "2t")
         lat, lon, tv = subset(temp["lats"], temp["lons"], temp["values"])
         T[f] = (tv - 273.15) * 9 / 5 + 32
-        snowfrac = None
+        snowfrac = frz = gust = None
         for m in msgs:
             if m["name"] == "csnow": snowfrac = subset(m["lats"], m["lons"], m["values"])[2]
+            elif m["name"] == "cfrzr": frz = subset(m["lats"], m["lons"], m["values"])[2]      # freezing rain flag
+            elif m["name"] == "gust": gust = subset(m["lats"], m["lons"], m["values"])[2]      # wind gust, m/s
         for m in msgs:  # rain and melted snow, mm; GFS files hold 6-hour buckets
             if m["name"] == "tp":
                 v = subset(m["lats"], m["lons"], m["values"])[2]
@@ -175,8 +178,10 @@ def gfs(cyc):
         inc = P[f] - P[PREV[f]] if PREV[f] in P else P[f]
         frac = snowfrac if snowfrac is not None else (T[f] <= 33).astype("float32")
         S[f] = (S.get(PREV[f], 0) + np.clip(inc, 0, None) * frac / 25.4 * 10)
-    T[0] = T[3]; P[0] = np.zeros_like(P[3]); S[0] = np.zeros_like(P[3])
-    return dict(lat=lat, lon=lon, T=T, P={k: v / 25.4 for k, v in P.items()}, S=S, run=cyc, snow_note="GFS snow where its precipitation type is snow")
+        G[f] = gust * 2.23694 if gust is not None else None                                  # mph
+        I[f] = I.get(PREV[f], 0) + (np.clip(inc, 0, None) * np.clip(frz, 0, 1) / 25.4 if frz is not None else 0)   # freezing rain, inches of water
+    T[0] = T[3]; P[0] = np.zeros_like(P[3]); S[0] = np.zeros_like(P[3]); G[0] = G[3]; I[0] = np.zeros_like(P[3])
+    return dict(lat=lat, lon=lon, T=T, P={k: v / 25.4 for k, v in P.items()}, S=S, G=G, I=I, run=cyc, snow_note="GFS snow where its precipitation type is snow")
 
 # ---------------------------------------------------------------- ECMWF IFS open data (CC BY 4.0)
 def ecmwf(cyc):
@@ -286,7 +291,7 @@ def grib_proj(blob):
             try: s0, s1 = step_hours(m.startStep), step_hours(m.endStep)
             except Exception: s0 = s1 = step_hours(getattr(m, "step", 0))
             ana = m.analDate.replace(tzinfo=dt.timezone.utc)
-            out.append(dict(name=m.shortName, s0=s0, s1=s1, t0=ana + dt.timedelta(hours=s0), t1=ana + dt.timedelta(hours=s1),
+            out.append(dict(name=m.shortName, s0=s0, s1=s1, t0=ana + dt.timedelta(hours=s0), t1=ana + dt.timedelta(hours=s1), units=str(getattr(m, "units", "")),
                             values=np.array(np.ma.filled(m.values.astype("float32"), np.nan))))
     return lats, lons, proj, out
 
@@ -326,7 +331,27 @@ def nws(start):
             store[f] = tot * scale
     accum(qpf, 1 / 25.4, P)          # kg/m² (mm) → inches
     accum(snow, 39.37, S)            # metres of snow → inches
-    return dict(lat=lats, lon=lons, proj=proj, T=T, P=P, S=S, run=max(m["t0"] for m in temp[:1]), snow_note="NWS forecast snow amount")
+    # Wind gusts (days 1-7) and the forecasters' ice accumulation from freezing rain (days 1-3). Either can be missing
+    # without holding up the rest.
+    G, I = {f: None for f in STEPS}, {f: None for f in STEPS}
+    try:
+        wg = read("VP.001-003", "wgust")[3]
+        try: wg += read("VP.004-007", "wgust")[3]
+        except Exception: pass
+        sc = 1.15078 if "kn" in wg[0]["units"].lower() else 2.23694   # knots → mph, else m/s → mph
+        gv = sorted(((m["t1"], m["values"]) for m in wg), key=lambda x: x[0]); gt = [t for t, _ in gv]
+        for f in STEPS:
+            t = start + dt.timedelta(hours=f)
+            if t < gt[0] - dt.timedelta(hours=3) or t > gt[-1]: continue
+            j = min(range(len(gt)), key=lambda i: abs((gt[i] - t).total_seconds()))   # the nearest forecast time
+            G[f] = gv[j][1] * sc
+    except Exception as e: log("  NWS gusts:", str(e)[:120])
+    try:
+        ice = read("VP.001-003", "iceaccum")[3]
+        u = ice[0]["units"].lower()
+        accum(ice, 39.37 if u.strip() == "m" else 1 / 25.4, I)   # metres → inches, or kg/m² (mm) → inches
+    except Exception as e: log("  NWS ice:", str(e)[:120])
+    return dict(lat=lats, lon=lons, proj=proj, T=T, P=P, S=S, G=G, I=I, run=max(m["t0"] for m in temp[:1]), snow_note="NWS forecast snow amount")
 
 def hrrr(start):
     """NOAA's HRRR (3 km, public domain), the newest 48-hour run (00, 06, 12 or 18Z). Snow is precipitation the HRRR
@@ -336,31 +361,89 @@ def hrrr(start):
     for cyc in (c0, c0 - dt.timedelta(hours=6), c0 - dt.timedelta(hours=12)):
         try:
             ymd, hh = cyc.strftime("%Y%m%d"), cyc.strftime("%H")
-            T, P, S = {}, {}, {}; tot = {0: 0}; lats = lons = proj = None
+            T, P, S, G, I = {}, {}, {}, {}, {}; tot = {0: 0}; lats = lons = proj = None
             for fh in range(3, 49, 3):
                 url = ("https://nomads.ncep.noaa.gov/cgi-bin/filter_hrrr_2d.pl?dir=%2Fhrrr." + ymd + "%2Fconus"
-                       f"&file=hrrr.t{hh}z.wrfsfcf{fh:02d}.grib2&var_TMP=on&var_APCP=on&var_CSNOW=on&lev_2_m_above_ground=on&lev_surface=on")
+                       f"&file=hrrr.t{hh}z.wrfsfcf{fh:02d}.grib2&var_TMP=on&var_APCP=on&var_CSNOW=on&var_CFRZR=on&var_GUST=on&lev_2_m_above_ground=on&lev_surface=on")
                 blob = get(url, ok404=True)
                 if not blob: raise RuntimeError(f"HRRR {hh}Z f{fh:02d} not available")
                 lats, lons, proj, msgs = grib_proj(blob); time.sleep(1)
-                frac = None
+                frac = frz = None
                 for m in msgs:
                     if m["name"] == "2t": T[fh] = (m["values"] - 273.15) * 9 / 5 + 32
                     elif m["name"] == "csnow": frac = m["values"]
+                    elif m["name"] == "cfrzr": frz = m["values"]
+                    elif m["name"] == "gust": G[fh] = m["values"] * 2.23694   # m/s → mph
                     elif m["name"] == "tp" and m["s0"] in tot: tot[m["s1"]] = tot[m["s0"]] + m["values"]
                 if fh not in tot or fh not in T: raise RuntimeError(f"HRRR f{fh:02d}: missing fields")
                 P[fh] = tot[fh]
                 inc = np.clip(P[fh] - (P.get(fh - 3, 0)), 0, None)
                 S[fh] = S.get(fh - 3, 0) + inc * (frac if frac is not None else (T[fh] <= 33)) / 25.4 * 10
-            T[0] = T[3]; P[0] = np.zeros_like(P[3]); S[0] = np.zeros_like(P[3])
+                I[fh] = I.get(fh - 3, 0) + (inc * np.clip(frz, 0, 1) / 25.4 if frz is not None else 0)   # freezing rain, inches of water
+            T[0] = T[3]; P[0] = np.zeros_like(P[3]); S[0] = np.zeros_like(P[3]); I[0] = np.zeros_like(P[3])
+            if 3 in G: G[0] = G[3]
             off = int(round((cyc - start).total_seconds() / 3600))
             line = lambda d, conv: {f: (conv(d[f - off]) if (f - off) in d else None) for f in STEPS}
             log(f"  HRRR run {cyc:%Y-%m-%d %HZ}, {off:+d} hours from the global models' run")
             return dict(lat=lats, lon=lons, proj=proj, run=cyc, snow_note="HRRR snow from its precipitation type",
-                        T=line(T, lambda x: x), P=line(P, lambda x: x / 25.4), S=line(S, lambda x: x))
+                        T=line(T, lambda x: x), P=line(P, lambda x: x / 25.4), S=line(S, lambda x: x), G=line(G, lambda x: x), I=line(I, lambda x: x))
         except Exception as e:
             log(f"  HRRR {cyc:%HZ}: {str(e)[:160]}")
     raise RuntimeError("no HRRR run available")
+
+def hrrr_hourly(places, deadline_min=15):
+    """Hour-by-hour precipitation from the newest 48-hour HRRR run for a few places: {key: [(hour end, inches of water,
+    snow share, freezing-rain share), ...]} and the run. Only the area around the places is downloaded (falls back to
+    the whole country if the server won't cut it). Stops early, keeping the hours it has, when time runs short."""
+    if not places: return {}, None
+    la = [p_["lat"] for p_ in places]; lo = [p_["lon"] for p_ in places]
+    box = f"&subregion=&toplat={max(la) + 1.5:.2f}&bottomlat={min(la) - 1.5:.2f}&leftlon={360 + min(lo) - 2:.2f}&rightlon={360 + max(lo) + 2:.2f}"
+    now = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)
+    c0 = now.replace(minute=0, second=0, microsecond=0, hour=now.hour // 6 * 6)
+    stop = time.time() + deadline_min * 60
+    for cyc in (c0, c0 - dt.timedelta(hours=6)):
+        ymd, hh = cyc.strftime("%Y%m%d"), cyc.strftime("%H"); out = {p_["k"]: [] for p_ in places}; tot = {0: 0}; smp = None; cut = box
+        try:
+            for fh in range(1, 49):
+                if time.time() > stop: log(f"  HRRR hourly: out of time at hour {fh}"); break
+                url = ("https://nomads.ncep.noaa.gov/cgi-bin/filter_hrrr_2d.pl?dir=%2Fhrrr." + ymd + "%2Fconus"
+                       f"&file=hrrr.t{hh}z.wrfsfcf{fh:02d}.grib2&var_APCP=on&var_CSNOW=on&var_CFRZR=on&lev_surface=on")
+                blob = get(url + cut, tries=2, ok404=True)
+                if blob is None and cut and fh == 1: cut = ""; blob = get(url, tries=2, ok404=True)   # no cutting: the whole country
+                if not blob: raise RuntimeError(f"hour {fh} not available")
+                lats, lons, proj, msgs = grib_proj(blob); time.sleep(0.5)
+                if smp is None: smp = sampler(dict(lat=lats, lon=lons, proj=proj), np.array(la), np.array(lo))
+                sn = fz = None
+                for m in msgs:
+                    if m["name"] == "tp" and m["s0"] in tot and m["s1"] not in tot: tot[m["s1"]] = tot[m["s0"]] + smp(m["values"])
+                    elif m["name"] == "csnow": sn = smp(m["values"])
+                    elif m["name"] == "cfrzr": fz = smp(m["values"])
+                if fh not in tot: raise RuntimeError(f"hour {fh}: no precipitation")
+                inc = np.clip(tot[fh] - tot.get(fh - 1, tot[fh]), 0, None) / 25.4
+                for n, p_ in enumerate(places):
+                    out[p_["k"]].append((cyc + dt.timedelta(hours=fh), float(np.nan_to_num(inc[n])), float(np.nan_to_num(sn[n])) if sn is not None else 0.0, float(np.nan_to_num(fz[n])) if fz is not None else 0.0))
+            if any(out.values()): log(f"  HRRR hourly: {cyc:%HZ} run, {len(next(iter(out.values())))} hours for {len(places)} places"); return out, cyc
+        except Exception as e:
+            log(f"  HRRR hourly {cyc:%HZ}: {str(e)[:160]}")
+    return {}, None
+
+def hourly_timing(series, var):
+    """When it falls, from hour-by-hour amounts: {"start", "end", "peak": [from, to], "total"} or None."""
+    if not series: return None
+    rate = [(t, (w * s * 10) if var == "snow" else (w * (1 - s))) for t, w, s, z in series]   # snow at 10 to 1, or rain
+    thr = 0.1 if var == "snow" else 0.02
+    wet = {i for i, (t, r) in enumerate(rate) if r >= thr}
+    if not wet: return None
+    pair = [rate[i][1] + (rate[i + 1][1] if i + 1 < len(rate) else 0) for i in range(len(rate))]
+    pk = max(range(len(pair)), key=lambda i: pair[i])
+    lo = hi = min(wet, key=lambda i: abs(i - pk))
+    while lo - 1 in wet or lo - 2 in wet: lo = lo - 1 if lo - 1 in wet else lo - 2
+    while hi + 1 in wet or hi + 2 in wet: hi = hi + 1 if hi + 1 in wet else hi + 2
+    total = sum(r for t, r in rate[lo:hi + 1])
+    if total < (0.5 if var == "snow" else 0.2): return None
+    one = dt.timedelta(hours=1)
+    return {"start": (rate[lo][0] - one).isoformat(), "end": rate[hi][0].isoformat(),
+            "peak": [(rate[pk][0] - one).isoformat(), rate[min(pk + 1, len(rate) - 1)][0].isoformat()], "total": round(total, 2 if var != "snow" else 1)}
 
 def sampler(md, tlat, tlon):
     """A function that resamples one of the model's fields to the points tlat/tlon (2-D or 1-D arrays), blending the
@@ -399,14 +482,43 @@ def in_grid(md, la, lo):
 def city_series(md):
     if md.get("proj"):  # high-detail grids: blend the nearest points; missing values become null
         la = np.array([c["lat"] for c in CITIES]); lo = np.array([c["lon"] for c in CITIES]); smp = sampler(md, la, lo)
-        cols = {k: {f: smp(md[k][f]) for f in STEPS} for k in ("T", "P", "S")}
+        cols = {k: {f: smp(md.get(k, {}).get(f)) for f in STEPS} for k in ("T", "P", "S", "G", "I")}
         r = lambda v, n: None if v != v else round(float(v), n)
-        return {c["k"]: [[r(cols["T"][f][i], 1), r(cols["P"][f][i], 2), r(cols["S"][f][i], 1)] for f in STEPS] for i, c in enumerate(CITIES)}
+        return {c["k"]: [[r(cols["T"][f][i], 1), r(cols["P"][f][i], 2), r(cols["S"][f][i], 1), r(cols["G"][f][i], 0), r(cols["I"][f][i], 2)] for f in STEPS] for i, c in enumerate(CITIES)}
     out = {}
     for c in CITIES:
         if not in_grid(md, c["lat"], c["lon"]): continue   # outside the lower 48: no forecast rather than a wrong one
         i, j = nearest(md, c["lat"], c["lon"])
-        out[c["k"]] = [[round(float(md["T"][f][i, j]), 1), round(float(md["P"][f][i, j]), 2), round(float(md["S"][f][i, j]), 1)] for f in STEPS]
+        g, ic = md.get("G", {}), md.get("I", {})
+        val = lambda d, f, n: None if d.get(f) is None or np.ndim(d.get(f)) == 0 else round(float(d[f][i, j]), n)
+        out[c["k"]] = [[round(float(md["T"][f][i, j]), 1), round(float(md["P"][f][i, j]), 2), round(float(md["S"][f][i, j]), 1), val(g, f, 0), val(ic, f, 2)] for f in STEPS]
+    return out
+
+# ---------------------------------------------------------------- wind and ice, city by city
+def wind_ice(points, clocks, now, hours=72):
+    """Each city's strongest gust and its freezing rain over the next `hours`, by model, for cities where any model
+    has gusts of 40 mph or more or a few hundredths of an inch of ice: {city: {model: {"g": [mph, time], "i": [inches,
+    start, end]}}}. `clocks` gives the time each model's hour 0 stands for."""
+    out = {}
+    for m, rows in points.items():
+        c0 = clocks.get(m)
+        if c0 is None: continue
+        t_of = [c0 + dt.timedelta(hours=s) for s in STEPS]
+        idx = [i for i, t in enumerate(t_of) if now - dt.timedelta(hours=3) <= t <= now + dt.timedelta(hours=hours)]
+        if not idx: continue
+        for k, row in rows.items():
+            rec = {}
+            gs = [(row[i][3], i) for i in idx if len(row[i]) > 3 and row[i][3] is not None]
+            if gs:
+                g, i = max(gs)
+                if g >= 40: rec["g"] = [int(round(g)), t_of[i].isoformat()]
+            ice = [(row[i][4], i) for i in idx if len(row[i]) > 4 and row[i][4] is not None]
+            if len(ice) >= 2:
+                total = ice[-1][0] - ice[0][0]
+                if total >= 0.03:
+                    grow = [i for (v, i), (v0, _) in zip(ice[1:], ice[:-1]) if v - v0 >= 0.005]
+                    rec["i"] = [round(total, 2), t_of[grow[0] - 1 if grow[0] > 0 else grow[0]].isoformat() if grow else None, t_of[grow[-1]].isoformat() if grow else None]
+            if rec: out.setdefault(k, {})[m] = rec
     return out
 
 # ---------------------------------------------------------------- the map
@@ -801,6 +913,13 @@ def main():
     log("storm:", storm, "· snowiest big cities:", sorted(((round(max(totals[m][c['k']] for m in totals), 1), c["k"]) for c in big), reverse=True)[:5])
     meta = {"ok": True, "made": dt.datetime.now(dt.timezone.utc).isoformat(), "steps": STEPS, "notes": notes,
             "runs": {k: m["run"].isoformat() for k, m in models.items()}, "storm": storm, "log": LOG[-60:]}
+    try:   # wind gusts and freezing rain for the next 3 days, city by city (American, NWS, HRRR)
+        clocks = {k: (start if k in ("nws", "hrrr") else models[k]["run"]) for k in models}
+        wi = wind_ice({k: points[k] for k in points if k in ("gfs", "nws", "hrrr")}, clocks, dt.datetime.now(dt.timezone.utc))
+        meta["extras"] = {"made": meta["made"], "wind_ice": wi, "runs": {k: meta["runs"][k] for k in ("gfs", "nws", "hrrr") if k in meta["runs"]}}
+        log(f"wind and ice: {len(wi)} cities with gusts of 40+ mph or ice")
+    except Exception:
+        log("wind and ice failed:", traceback.format_exc()[-400:])
     files = {}
     if (storm or force) and len(globals_) >= 2:
         try:
