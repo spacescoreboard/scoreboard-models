@@ -6,7 +6,9 @@ runs every 3 hours (see .github/workflows/stormmode.yml) and:
   1. downloads the NWS forecast grids and the newest HRRR run (the same readers as models.py), lined up with the clock
      of the latest Forecast models run, so they sit on the map beside the American, European and Canadian;
   2. sends their map grids to the website (/wp-json/wis/v1/models/refresh), which swaps them in for the NWS and HRRR
-     and keeps everything else from that run;
+     and keeps everything else from that run, together with each city's gusts and freezing rain from the fresh NWS and
+     HRRR, and for the cities on the storm cards, when the snow or rain starts, is heaviest and ends, from the HRRR's
+     hour-by-hour forecast (the newest 48-hour run, every hour, just the storm areas);
   3. republishes GitHub Pages: the high-detail (2-mile) NWS and HRRR tiles made new, and the latest run's delivery
      folder copied over unchanged, with the refreshed grids beside it (refresh/) for the site to collect itself when
      GitHub can't reach it.
@@ -37,7 +39,7 @@ def pages_base():
     return f"https://{owner.lower()}.github.io/{name}/"
 
 def storm_cards():
-    """Storm cards whose storm isn't over (not test cards), from the ensemble job's ens-data branch."""
+    """Storm cards whose storm isn't over (not test cards), from the ensemble job's ens-data branch: the cards."""
     owner, name = repo_parts()
     blob = M.get(f"https://raw.githubusercontent.com/{owner}/{name}/ens-data/cards/cards.json?t={int(time.time())}", tries=2, timeout=30, ok404=True)
     if not blob: return []
@@ -45,14 +47,14 @@ def storm_cards():
     out = []
     for c in json.loads(blob).get("cards", []):
         try:
-            if not c.get("test") and dt.datetime.fromisoformat(c["window"][1]) > now: out.append(c["featured"]["name"])
+            if not c.get("test") and dt.datetime.fromisoformat(c["window"][1]) > now: out.append(c)
         except Exception:
             pass
     return out
 
 def main():
     cards = storm_cards()
-    log("storm cards:", ", ".join(cards) or "none", "(forced)" if FORCE else "")
+    log("storm cards:", ", ".join(c["featured"]["name"] for c in cards) or "none", "(forced)" if FORCE else "")
     if not cards and not FORCE:
         log("No storm coming: nothing to do."); return
     base = pages_base() + folder() + "/"
@@ -84,6 +86,28 @@ def main():
         grids.update(M.export_grids(md, key))
     runs = {k: md["run"].isoformat() for k, md in fresh.items()}
     note = {"made": dt.datetime.now(dt.timezone.utc).isoformat(), "stamp": stamp, "runs": runs, "grids": sorted(grids)}
+
+    # Wind gusts and freezing rain from the fresh NWS and HRRR, and hour-by-hour timing (the HRRR, every hour) for the
+    # cities on the storm cards.
+    extras = {"made": note["made"], "runs": runs, "wind_ice": {}, "timing": {}}
+    try:
+        pts = {k: M.city_series(md) for k, md in fresh.items()}
+        extras["wind_ice"] = M.wind_ice(pts, {k: start for k in fresh}, dt.datetime.now(dt.timezone.utc))
+    except Exception:
+        log("wind and ice failed:", traceback.format_exc()[-300:])
+    try:
+        places, kind = [], {}
+        for c in cards:
+            for r in c.get("cities", []):
+                if r.get("tier") != "Unlikely" and r["k"] not in kind: places.append(r); kind[r["k"]] = c["var"]
+        hours, hrun = M.hrrr_hourly(places)
+        for k, ser in hours.items():
+            t = M.hourly_timing(ser, kind[k])
+            if t: t["var"] = kind[k]; t["run"] = hrun.isoformat(); extras["timing"][k] = t
+        log(f"hourly timing: {len(extras['timing'])} of {len(places)} cities")
+    except Exception:
+        log("hourly timing failed:", traceback.format_exc()[-300:])
+    note["extras"] = extras
 
     # 1. Straight to the site.
     url, skey = os.environ.get("SITE_URL", "").rstrip("/"), os.environ.get("WIS_MODELS_KEY", "")
